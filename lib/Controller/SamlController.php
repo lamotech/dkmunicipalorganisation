@@ -26,6 +26,7 @@ use OCP\User\Events\UserFirstTimeLoggedInEvent;
 use OCP\IGroupManager;
 use OCP\ICacheFactory;
 use OCP\IConfig;
+use OCP\Security\ICrypto;
 use OCP\Security\ISecureRandom;
 /**
  * These endpoints must be callable by the IdP, so they are public and no CSRF.
@@ -51,6 +52,7 @@ class SamlController extends Controller {
 		private ICacheFactory $cacheFactory,
 		private IConfig $config,
 		private ISecureRandom $secureRandom,
+		private ICrypto $crypto,
 	) {
 		parent::__construct($appName, $request);
 	}
@@ -73,6 +75,11 @@ class SamlController extends Controller {
 			$returnTo = $this->urlGenerator->linkToRouteAbsolute('dashboard.dashboard.index');
 		}
 	
+		// Desktop/mobile client login flow: the state tokens live in the PHP session,
+		// but the IdP POSTs back to the ACS cross-site, so the (SameSite=Lax) session
+		// cookie is not sent and that session is lost. Carry them over in a cookie.
+		$this->saveClientFlowState();
+
 		$url = $this->samlService->getLoginRedirectUrl($returnTo);
 		return new RedirectResponse($url);
 	}
@@ -399,6 +406,9 @@ class SamlController extends Controller {
 			// Do this AFTER all login operations to ensure session is stable
 			$this->session->set('dkmo.saml_login', true);
 			$this->session->set('dkmo.user_id', $userId);
+
+			// Restore desktop/mobile client login flow state (lost due to cross-site POST)
+			$this->restoreClientFlowState();
 
 			// For new users, initialize their storage AFTER login is complete
 			// This ensures the filesystem is set up in the correct user context
@@ -851,6 +861,80 @@ class SamlController extends Controller {
 	 *
 	 * @return TemplateResponse
 	 */
+	/**
+	 * Session keys used by Nextcloud's client login flows (v1 and v2).
+	 * They must survive the round trip to the IdP, otherwise the grant page
+	 * fails with "State token does not match".
+	 */
+	private const CLIENT_FLOW_SESSION_KEYS = [
+		'client.flow.v2.login.token',
+		'client.flow.v2.state.token',
+		'client.flow.state.token',
+		'oauth.state',
+	];
+	private const CLIENT_FLOW_COOKIE = 'dkmo_client_flow';
+	private const CLIENT_FLOW_TTL = 15 * 60;
+
+	private function saveClientFlowState(): void {
+		$values = [];
+		foreach (self::CLIENT_FLOW_SESSION_KEYS as $key) {
+			$value = $this->session->get($key);
+			if (is_string($value) && $value !== '') {
+				$values[$key] = $value;
+			}
+		}
+		if ($values === []) {
+			return;
+		}
+
+		$payload = $this->crypto->encrypt(json_encode(['t' => time(), 'v' => $values]));
+		$this->setClientFlowCookie($payload, time() + self::CLIENT_FLOW_TTL);
+
+		$this->traceLogger->trace('client_flow_state_saved', ['keys' => array_keys($values)]);
+	}
+
+	private function restoreClientFlowState(): void {
+		$payload = $this->request->getCookie(self::CLIENT_FLOW_COOKIE);
+		if (!is_string($payload) || $payload === '') {
+			return;
+		}
+		// One-shot: always remove the cookie
+		$this->setClientFlowCookie('', time() - 3600);
+
+		try {
+			$data = json_decode($this->crypto->decrypt($payload), true, 512, JSON_THROW_ON_ERROR);
+		} catch (\Throwable $e) {
+			$this->traceLogger->trace('client_flow_state_invalid', ['error' => $e->getMessage()]);
+			return;
+		}
+		if (!is_array($data) || !isset($data['t'], $data['v']) || !is_array($data['v'])
+			|| (time() - (int)$data['t']) > self::CLIENT_FLOW_TTL) {
+			$this->traceLogger->trace('client_flow_state_expired');
+			return;
+		}
+
+		$restored = [];
+		foreach ($data['v'] as $key => $value) {
+			if (in_array($key, self::CLIENT_FLOW_SESSION_KEYS, true) && is_string($value)) {
+				$this->session->set($key, $value);
+				$restored[] = $key;
+			}
+		}
+		$this->traceLogger->trace('client_flow_state_restored', ['keys' => $restored]);
+	}
+
+	private function setClientFlowCookie(string $value, int $expires): void {
+		$secure = $this->request->getServerProtocol() === 'https';
+		setcookie(self::CLIENT_FLOW_COOKIE, $value, [
+			'expires' => $expires,
+			'path' => \OC::$WEBROOT ? \OC::$WEBROOT . '/' : '/',
+			'secure' => $secure,
+			'httponly' => true,
+			// Must be sent on the IdP's cross-site POST to the ACS
+			'samesite' => $secure ? 'None' : 'Lax',
+		]);
+	}
+
 	private function showNoAccessPage(): TemplateResponse {
 		return new TemplateResponse(
 			'dkmunicipalorganisation',
