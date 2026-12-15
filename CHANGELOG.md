@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- SAML logins are now accepted only if the assertion (or the response around it) is signed by the identity provider, and if issuer, audience, recipient and validity period are correct. Previously the signature was not verified.
+
+### Fixed
+
+- Connecting the Nextcloud desktop and mobile clients through SAML login failed with "State token does not match".
+- The return URL is no longer sent as RelayState when it is longer than the 80 bytes SAML allows.
+- The log now shows why a SAML assertion could not be decrypted.
+
 ## [1.2.3] - 2026-11-12
 
 ### Security

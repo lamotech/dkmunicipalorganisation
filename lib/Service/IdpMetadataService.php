@@ -25,13 +25,19 @@ class IdpMetadataService {
 		// Parse metadata → OneLogin settings
 		$parsed = IdPMetadataParser::parseXML($xml);
 
+		// All signing certificates: the IdP publishes two while it changes certificate
+		$signingCerts = $parsed['idp']['x509certMulti']['signing'] ?? [];
+		if ($signingCerts === [] && !empty($parsed['idp']['x509cert'])) {
+			$signingCerts = [$parsed['idp']['x509cert']];
+		}
+
 		// Normalize minimal fields needed by SamlService
 		return [
 			'entityId' => $parsed['idp']['entityId'],
 			'singleSignOnService' => $parsed['idp']['singleSignOnService'],
 			'singleLogoutService' => $parsed['idp']['singleLogoutService'] ?? null,
-			'x509cert' => $parsed['idp']['x509cert'] ?? '',
-			// 'x509certMulti' => $parsed['idp']['x509certMulti'] ?? null,
+			'x509cert' => $signingCerts[0] ?? '',
+			'x509certsSigning' => $signingCerts,
 		];
 	}
 }

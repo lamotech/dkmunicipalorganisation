@@ -17,6 +17,7 @@ class SamlService {
 		private IdpMetadataService $idpMetadata,
 		private CertificateRepository $certificateRepository,
 		private Configuration $configuration,
+		private SamlSignatureValidator $signatureValidator,
 	) {}
 
 	/**
@@ -211,6 +212,34 @@ XML;
 		$this->session->set('dkmo.request_id', $requestId);
 
 		return $url;
+	}
+
+	/**
+	 * Verifies that a decrypted assertion comes from the IdP and is meant for us.
+	 * Either the assertion itself or the Response around it must be signed.
+	 *
+	 * @param callable(string): string $decrypt decrypts the assertion in a Response
+	 * @return string the verified assertion; use only this from here on
+	 */
+	public function verifyAssertion(string $assertionXml, string $responseXml, callable $decrypt): string {
+		$idp = $this->idpMetadata->getIdpSettingsFromMetadata();
+		$certificates = $idp['x509certsSigning'];
+
+		if ($this->signatureValidator->isAssertionSigned($assertionXml)) {
+			$verified = $this->signatureValidator->verifyAssertion($assertionXml, $certificates);
+		} else {
+			// Decrypt again from the verified Response, so that nothing unsigned is used
+			$verified = $decrypt($this->signatureValidator->verifyResponse($responseXml, $certificates));
+		}
+
+		$acsUrlPath = $this->configuration->getConfigValue('acs_url', '/index.php/apps/dkmunicipalorganisation/saml/acs');
+		$this->signatureValidator->checkConditions(
+			$verified,
+			$idp['entityId'],
+			$this->getSpEntityId(),
+			$this->urlGenerator->getAbsoluteURL($acsUrlPath),
+		);
+		return $verified;
 	}
 
 	/**

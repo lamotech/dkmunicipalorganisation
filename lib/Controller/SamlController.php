@@ -78,9 +78,19 @@ class SamlController extends Controller {
 		// Desktop/mobile client login flow: the state tokens live in the PHP session,
 		// but the IdP POSTs back to the ACS cross-site, so the (SameSite=Lax) session
 		// cookie is not sent and that session is lost. Carry them over in a cookie.
-		$this->saveClientFlowState();
+		// The return URL goes in the same cookie when it is too long for RelayState
+		// (SAML limits it to 80 bytes); the IdP then gets the same short RelayState
+		// as in an ordinary browser login.
+		$relayState = $returnTo;
+		if (strlen($returnTo) > self::RELAY_STATE_MAX_LENGTH) {
+			$this->saveClientFlowState($returnTo);
+			$relayState = $this->urlGenerator->linkToRouteAbsolute('dashboard.dashboard.index');
+		} elseif ($this->request->getCookie(self::CLIENT_FLOW_COOKIE) !== null) {
+			// Ordinary login: drop what an abandoned client login may have left behind
+			$this->setClientFlowCookie('', time() - 3600);
+		}
 
-		$url = $this->samlService->getLoginRedirectUrl($returnTo);
+		$url = $this->samlService->getLoginRedirectUrl($relayState);
 		return new RedirectResponse($url);
 	}
 
@@ -159,10 +169,30 @@ class SamlController extends Controller {
 
 		// Parse the decrypted assertion directly (bypass OneLogin library which can't handle RSA-OAEP SHA256)
 		if (!isset($decryptedAssertion)) {
-			throw new \RuntimeException('Failed to decrypt SAML assertion');
+			$details = [
+				'reason' => $logData['DecryptionError'] ?? 'unknown',
+				'method' => $this->request->getMethod(),
+				'samlResponseLength' => strlen($samlResponseB64),
+				'relayStateLength' => strlen((string)$relayState),
+				'relayState' => (string)$relayState,
+			] + $this->extractSamlStatus($samlResponseXml);
+			$this->traceLogger->trace('saml_decrypt_failed', $details);
+			throw new \RuntimeException('Failed to decrypt SAML assertion: ' . json_encode($details, JSON_UNESCAPED_SLASHES));
 		}
 
-		$principal = $this->parseDecryptedAssertion($decryptedAssertion);
+		// Being able to decrypt it proves nothing about the sender: verify the IdP's signature
+		try {
+			$verifiedAssertion = $this->samlService->verifyAssertion(
+				$decryptedAssertion,
+				$samlResponseXml,
+				fn (string $xml): string => $this->decryptSamlAssertion($xml),
+			);
+		} catch (\Exception $e) {
+			$this->traceLogger->trace('saml_verification_failed', ['reason' => $e->getMessage()]);
+			throw new \RuntimeException('SAML login rejected: ' . $e->getMessage(), 0, $e);
+		}
+
+		$principal = $this->parseDecryptedAssertion($verifiedAssertion);
 		$this->traceLogger->trace('principal_parsed', $principal);
 
 		// Check user privileges from the assertion
@@ -296,6 +326,7 @@ class SamlController extends Controller {
 
 		// Initialize relay before try block
 		$savedRelay = '';
+		$cookieReturnTo = null;
 
 		try {
 			// Use Nextcloud's internal session manager for proper session persistence
@@ -408,7 +439,7 @@ class SamlController extends Controller {
 			$this->session->set('dkmo.user_id', $userId);
 
 			// Restore desktop/mobile client login flow state (lost due to cross-site POST)
-			$this->restoreClientFlowState();
+			$cookieReturnTo = $this->restoreClientFlowState();
 
 			// For new users, initialize their storage AFTER login is complete
 			// This ensures the filesystem is set up in the correct user context
@@ -452,7 +483,7 @@ class SamlController extends Controller {
 		}
 
 		// Determine where to redirect (use savedRelay since session is closed)
-		$returnTo = (string)($this->request->getParam('RelayState', '') ?: $savedRelay ?: '');
+		$returnTo = (string)($cookieReturnTo ?: $this->request->getParam('RelayState', '') ?: $savedRelay ?: '');
 
 		// Ensure we redirect to a local path, not back to IdP
 		if ($returnTo === '' || strpos($returnTo, 'saml') !== false || strpos($returnTo, 'eksterntest') !== false) {
@@ -472,6 +503,34 @@ class SamlController extends Controller {
 	 * Decrypt the EncryptedAssertion from a SAML Response
 	 * Manual decryption for RSA-OAEP with SHA256 + AES-256-GCM
 	 */
+	/**
+	 * Read the top-level samlp:Status of a SAML Response (for diagnostics).
+	 * An IdP that rejects a request answers with a non-success status and no assertion.
+	 */
+	private function extractSamlStatus(string $samlResponseXml): array {
+		if ($samlResponseXml === '') {
+			return ['status' => 'no SAMLResponse in request'];
+		}
+		$doc = new \DOMDocument();
+		if (!@$doc->loadXML($samlResponseXml)) {
+			return ['status' => 'SAMLResponse is not valid XML'];
+		}
+		$xpath = new \DOMXPath($doc);
+		$xpath->registerNamespace('samlp', 'urn:oasis:names:tc:SAML:2.0:protocol');
+		$codes = [];
+		foreach ($xpath->query('/samlp:Response/samlp:Status//samlp:StatusCode') as $node) {
+			$codes[] = $node->getAttribute('Value');
+		}
+		$message = $xpath->query('/samlp:Response/samlp:Status/samlp:StatusMessage')->item(0);
+		$root = $doc->documentElement;
+		return [
+			'statusCodes' => $codes,
+			'statusMessage' => $message ? trim($message->textContent) : null,
+			'inResponseTo' => $root ? $root->getAttribute('InResponseTo') : null,
+			'issuer' => ($issuer = $xpath->query('/samlp:Response/*[local-name()="Issuer"]')->item(0)) ? trim($issuer->textContent) : null,
+		];
+	}
+
 	private function decryptSamlAssertion(string $samlResponseXml): string {
 		if (empty($samlResponseXml)) {
 			throw new \RuntimeException('Empty SAML response');
@@ -874,8 +933,9 @@ class SamlController extends Controller {
 	];
 	private const CLIENT_FLOW_COOKIE = 'dkmo_client_flow';
 	private const CLIENT_FLOW_TTL = 15 * 60;
+	private const RELAY_STATE_MAX_LENGTH = 80;
 
-	private function saveClientFlowState(): void {
+	private function saveClientFlowState(string $returnTo): void {
 		$values = [];
 		foreach (self::CLIENT_FLOW_SESSION_KEYS as $key) {
 			$value = $this->session->get($key);
@@ -883,20 +943,24 @@ class SamlController extends Controller {
 				$values[$key] = $value;
 			}
 		}
-		if ($values === []) {
-			return;
-		}
 
-		$payload = $this->crypto->encrypt(json_encode(['t' => time(), 'v' => $values]));
+		$payload = $this->crypto->encrypt(json_encode(['t' => time(), 'v' => $values, 'r' => $returnTo], JSON_THROW_ON_ERROR));
+		if (strlen($payload) > 3800) {
+			// Browsers drop cookies over 4 KB: keep the tokens, give up the return URL
+			$payload = $this->crypto->encrypt(json_encode(['t' => time(), 'v' => $values], JSON_THROW_ON_ERROR));
+		}
 		$this->setClientFlowCookie($payload, time() + self::CLIENT_FLOW_TTL);
 
 		$this->traceLogger->trace('client_flow_state_saved', ['keys' => array_keys($values)]);
 	}
 
-	private function restoreClientFlowState(): void {
+	/**
+	 * @return string|null the return URL saved at login, if any
+	 */
+	private function restoreClientFlowState(): ?string {
 		$payload = $this->request->getCookie(self::CLIENT_FLOW_COOKIE);
 		if (!is_string($payload) || $payload === '') {
-			return;
+			return null;
 		}
 		// One-shot: always remove the cookie
 		$this->setClientFlowCookie('', time() - 3600);
@@ -905,12 +969,12 @@ class SamlController extends Controller {
 			$data = json_decode($this->crypto->decrypt($payload), true, 512, JSON_THROW_ON_ERROR);
 		} catch (\Throwable $e) {
 			$this->traceLogger->trace('client_flow_state_invalid', ['error' => $e->getMessage()]);
-			return;
+			return null;
 		}
 		if (!is_array($data) || !isset($data['t'], $data['v']) || !is_array($data['v'])
 			|| (time() - (int)$data['t']) > self::CLIENT_FLOW_TTL) {
 			$this->traceLogger->trace('client_flow_state_expired');
-			return;
+			return null;
 		}
 
 		$restored = [];
@@ -921,6 +985,8 @@ class SamlController extends Controller {
 			}
 		}
 		$this->traceLogger->trace('client_flow_state_restored', ['keys' => $restored]);
+
+		return isset($data['r']) && is_string($data['r']) ? $data['r'] : null;
 	}
 
 	private function setClientFlowCookie(string $value, int $expires): void {
